@@ -144,7 +144,27 @@ class ScrapeResponse(BaseModel):
 
 
 def _check_api_key(x_api_key: str | None):
-    if API_KEY and x_api_key != API_KEY:
+    """
+    Fails CLOSED, not open: if the server has no API_KEY configured at all
+    (e.g. it was never set in Railway's Variables tab, or a prior deploy
+    hasn't picked up the new value yet), every request is now REJECTED
+    with a clear "server not configured" error — not silently allowed
+    through. The old behavior treated "no key configured" as "no
+    protection needed," which meant literally any string typed into the
+    API key field would work, with no visible sign of it from the
+    frontend. That's backwards for something gating a real service.
+    """
+    if not API_KEY:
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Server misconfigured: no API_KEY is set. This endpoint "
+                "refuses all requests until one is configured (Railway -> "
+                "your service -> Variables tab -> add API_KEY), specifically "
+                "so a missing key can never accidentally mean 'no protection.'"
+            ),
+        )
+    if x_api_key != API_KEY:
         raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
 
 
@@ -768,8 +788,20 @@ def upload_page():
         }
 
         window.addEventListener('DOMContentLoaded', () => {
-          const savedKey = loadApiKey();
-          if (savedKey) document.getElementById('apiKey').value = savedKey;
+          // If embedded from WordPress with ?api_key=... in the iframe URL,
+          // use that automatically — this is what makes "log into WordPress,
+          // the tool is just ready" actually work, instead of asking the
+          // person to separately know and type a key. Falls back to
+          // whatever was saved from a previous visit if no param is present.
+          const params = new URLSearchParams(window.location.search);
+          const urlKey = params.get('api_key');
+          if (urlKey) {
+            document.getElementById('apiKey').value = urlKey;
+            saveApiKey(urlKey);
+          } else {
+            const savedKey = loadApiKey();
+            if (savedKey) document.getElementById('apiKey').value = savedKey;
+          }
 
           const saved = loadJobFromStorage();
           if (saved && saved.jobId) {
