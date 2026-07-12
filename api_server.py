@@ -502,6 +502,24 @@ def upload_page():
         button.primary:disabled { background: var(--border-bright); color: var(--text-faint); cursor: not-allowed; }
         button.primary:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
 
+        .resume-link {
+          text-align: center;
+          font-size: 12.5px;
+          color: var(--text-faint);
+          text-decoration: underline;
+          text-underline-offset: 2px;
+          cursor: pointer;
+          margin: 12px 0 0;
+        }
+        .resume-link:hover { color: var(--text-muted); }
+        .resume-box {
+          display: flex;
+          gap: 8px;
+          margin-top: 10px;
+        }
+        .resume-box input[type="text"] { margin-bottom: 0; flex: 1; }
+        .resume-box button { flex-shrink: 0; }
+
         button.secondary {
           background: transparent;
           color: var(--text);
@@ -625,6 +643,12 @@ def upload_page():
             </div>
             <button class="primary" id="uploadBtn" onclick="upload()">Start scan</button>
 
+            <p class="resume-link" id="resumeToggle" onclick="toggleResumeBox()">Resume a previous scan</p>
+            <div class="resume-box" id="resumeBox" style="display:none;">
+              <input type="text" id="resumeJobId" placeholder="Job ID">
+              <button class="secondary" onclick="resumeFromInput()">Reconnect</button>
+            </div>
+
             <div class="readout" id="readout">
               <div class="readout-row">
                 <span class="readout-label">Job</span>
@@ -653,6 +677,59 @@ def upload_page():
         let pollTimer = null;
         let sinceIndex = 0;
         let consoleHasEntries = false;
+
+        // ---- Persistence: survive a refresh or closed tab -------------
+        // The SCAN ITSELF always keeps running on the server regardless of
+        // what the browser does — that part was never at risk. What WAS
+        // at risk is the page losing track of *which* job to show you.
+        // We save the job id (and your API key, for convenience) to this
+        // browser's local storage, so reopening/refreshing this exact page
+        // on this exact browser automatically reconnects and rebuilds the
+        // log. For a different device/browser, use "Resume a previous
+        // scan" below with the job id you were shown when it started.
+        const STORAGE_KEY = 'contact_scanner_job';
+        const STORAGE_API_KEY = 'contact_scanner_api_key';
+
+        function saveJobToStorage(jobId, total) {
+          try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ jobId, total })); } catch (e) {}
+        }
+        function loadJobFromStorage() {
+          try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null'); } catch (e) { return null; }
+        }
+        function clearJobFromStorage() {
+          try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
+        }
+
+        function saveApiKey(key) {
+          try { localStorage.setItem(STORAGE_API_KEY, key); } catch (e) {}
+        }
+        function loadApiKey() {
+          try { return localStorage.getItem(STORAGE_API_KEY) || ''; } catch (e) { return ''; }
+        }
+
+        function attachToJob(jobId, total) {
+          currentJobId = jobId;
+          sinceIndex = 0;
+          consoleHasEntries = false;
+          document.getElementById('jobIdText').textContent = jobId;
+          if (total) document.getElementById('totalCount').textContent = total;
+          document.getElementById('readout').classList.add('visible');
+          document.getElementById('console').innerHTML = '<div class="console-empty">Loading previous results…</div>';
+          if (pollTimer) clearInterval(pollTimer);
+          pollTimer = setInterval(checkStatus, 3000);
+          checkStatus();
+        }
+
+        window.addEventListener('DOMContentLoaded', () => {
+          const savedKey = loadApiKey();
+          if (savedKey) document.getElementById('apiKey').value = savedKey;
+
+          const saved = loadJobFromStorage();
+          if (saved && saved.jobId) {
+            setMsg('Reconnected to your previous scan (' + saved.jobId + ').');
+            attachToJob(saved.jobId, saved.total);
+          }
+        });
 
         const dropzone = document.getElementById('dropzone');
         const fileInput = document.getElementById('fileInput');
@@ -685,7 +762,22 @@ def upload_page():
         function requireKey() {
           const key = document.getElementById('apiKey').value;
           if (!key) { setMsg('Enter your API key first.', true); return null; }
+          saveApiKey(key);
           return key;
+        }
+
+        function toggleResumeBox() {
+          const box = document.getElementById('resumeBox');
+          box.style.display = box.style.display === 'none' ? 'flex' : 'none';
+        }
+
+        function resumeFromInput() {
+          const key = requireKey();
+          if (!key) return;
+          const jobId = document.getElementById('resumeJobId').value.trim();
+          if (!jobId) { setMsg('Enter a job id first.', true); return; }
+          setMsg('Reconnecting to job ' + jobId + '…');
+          attachToJob(jobId, null);
         }
 
         // ============ SINGLE SITE ============
@@ -747,18 +839,9 @@ def upload_page():
             const data = await resp.json();
             if (!resp.ok) { setMsg('Error: ' + (data.detail || resp.status), true); return; }
 
-            currentJobId = data.job_id;
-            sinceIndex = 0;
-            consoleHasEntries = false;
-            document.getElementById('jobIdText').textContent = currentJobId;
-            document.getElementById('totalCount').textContent = data.total_domains;
-            document.getElementById('readout').classList.add('visible');
-            document.getElementById('console').innerHTML = '<div class="console-empty">Waiting for the first result…</div>';
+            saveJobToStorage(data.job_id, data.total_domains);
             setMsg('Scan started — ' + data.total_domains + ' domains queued.');
-
-            if (pollTimer) clearInterval(pollTimer);
-            pollTimer = setInterval(checkStatus, 3000);
-            checkStatus();
+            attachToJob(data.job_id, data.total_domains);
           } catch (e) {
             setMsg('Upload failed: ' + e, true);
           } finally {
@@ -797,7 +880,18 @@ def upload_page():
           try {
             const resp = await fetch('/jobs/' + currentJobId + '/status?since=' + sinceIndex, { headers: { 'X-API-Key': key } });
             const data = await resp.json();
-            if (!resp.ok) { setMsg('Error: ' + (data.detail || resp.status), true); return; }
+            if (!resp.ok) {
+              if (resp.status === 404) {
+                // The job no longer exists on the server (e.g. it restarted).
+                // Don't keep retrying a dead job forever on every reload.
+                clearJobFromStorage();
+                if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+                setMsg('That job no longer exists on the server (it may have restarted). Start a new scan.', true);
+                return;
+              }
+              setMsg('Error: ' + (data.detail || resp.status), true);
+              return;
+            }
 
             const done = data.done || 0;
             const total = data.total || 1;
@@ -806,6 +900,7 @@ def upload_page():
             document.getElementById('doneCount').textContent = done;
             document.getElementById('totalCount').textContent = total;
             document.getElementById('scanFill').style.width = pct + '%';
+            saveJobToStorage(currentJobId, total);
 
             if (data.log && data.log.length) {
               appendConsoleLines(data.log);
