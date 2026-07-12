@@ -188,7 +188,11 @@ def scrape_one_domain(req: ScrapeRequest, x_api_key: str = Header(default=None))
     result = ces.process_domain(domain)
 
     if result["error"] != "blocked-cloudflare-challenge":
-        emails, pages = ces.browser_rescrape(domain)
+        # stop_at_first_email=False: this is the thorough single-check
+        # endpoint — check EVERY candidate page (homepage, contact, about)
+        # via the browser and merge everything found, rather than stopping
+        # the moment any one page yields an email.
+        emails, pages = ces.browser_rescrape(domain, stop_at_first_email=False)
         if emails:
             existing_emails = {e.strip() for e in result["emails"].split(";") if e.strip()}
             merged = existing_emails | emails
@@ -227,9 +231,24 @@ def _run_batch_job(job_id, domains):
         _jobs[job_id]["done"] = 0
         _jobs[job_id]["status"] = "running"
         _jobs[job_id]["log"] = []
+        _jobs[job_id]["cancel_requested"] = False
 
     results = []
     for i, domain in enumerate(domains, 1):
+        # Checked before every domain — a cancel request stops the loop
+        # cleanly here rather than mid-scrape. Whatever's already been
+        # checkpointed (every 3 domains) stays fully downloadable.
+        with _jobs_lock:
+            if _jobs[job_id].get("cancel_requested"):
+                _jobs[job_id]["status"] = "cancelled"
+                # Save immediately on cancel so the very latest results
+                # (since the last 3-domain checkpoint) aren't lost.
+                with open(csv_path, "w", newline="") as f:
+                    writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+                    writer.writeheader()
+                    writer.writerows(results)
+                return
+
         try:
             result = ces.process_domain(domain)
             if not result["emails"] and result["error"] not in ("blocked-cloudflare-challenge",):
@@ -273,6 +292,25 @@ def _run_batch_job(job_id, domains):
         _jobs[job_id]["status"] = "finished"
 
 
+@app.post("/jobs/{job_id}/cancel")
+def cancel_job(job_id: str, x_api_key: str = Header(default=None)):
+    """
+    Stop a running job early. Whatever's already been scanned stays fully
+    downloadable — this just tells the background loop to stop starting
+    NEW domains, it doesn't erase progress.
+    """
+    _check_api_key(x_api_key)
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Unknown job_id")
+        if job["status"] in ("finished", "cancelled"):
+            return {"job_id": job_id, "status": job["status"], "message": "Job already stopped."}
+        job["cancel_requested"] = True
+    return {"job_id": job_id, "status": "cancelling",
+            "message": "Cancel requested — will stop after the current domain."}
+
+
 @app.post("/jobs")
 async def create_job(file: UploadFile = File(...), x_api_key: str = Header(default=None)):
     """
@@ -294,7 +332,8 @@ async def create_job(file: UploadFile = File(...), x_api_key: str = Header(defau
         raise HTTPException(status_code=400, detail="No domains found in the uploaded file")
 
     with _jobs_lock:
-        _jobs[job_id] = {"status": "queued", "total": len(domains), "done": 0, "log": []}
+        _jobs[job_id] = {"status": "queued", "total": len(domains), "done": 0,
+                          "log": [], "cancel_requested": False}
 
     thread = threading.Thread(target=_run_batch_job, args=(job_id, domains), daemon=True)
     thread.start()
@@ -668,6 +707,7 @@ def upload_page():
               </div>
               <div class="readout-actions">
                 <button class="secondary" onclick="checkStatus()">Refresh now</button>
+                <button class="secondary" id="cancelBtn" onclick="cancelJob()" style="display:none;">Cancel scan</button>
                 <button class="primary" id="downloadBtn" onclick="downloadResults()" style="display:none;">Download results</button>
               </div>
               <div class="console" id="console"><div class="console-empty">Waiting for the first result…</div></div>
@@ -915,21 +955,54 @@ def upload_page():
             }
 
             const pill = document.getElementById('statusPill');
+            const isTerminal = data.status === 'finished' || data.status === 'cancelled';
             const isFinished = data.status === 'finished';
-            pill.className = 'status-pill ' + (isFinished ? 'finished' : 'running');
-            document.getElementById('statusText').textContent = isFinished ? 'done' : data.status;
-            document.getElementById('scanFill').classList.toggle('running', !isFinished);
+            pill.className = 'status-pill ' + (isTerminal ? 'finished' : 'running');
+            document.getElementById('statusText').textContent =
+              isFinished ? 'done' : (data.status === 'cancelled' ? 'cancelled' : data.status);
+            document.getElementById('scanFill').classList.toggle('running', !isTerminal);
 
-            if (isFinished || done > 0) {
+            // Cancel is only offered while a job is actually in progress —
+            // once it's finished or already cancelled, there's nothing left to stop.
+            document.getElementById('cancelBtn').style.display = isTerminal ? 'none' : 'block';
+
+            if (isTerminal || done > 0) {
               document.getElementById('downloadBtn').style.display = 'block';
             }
-            if (isFinished && pollTimer) {
+            if (isTerminal && pollTimer) {
               clearInterval(pollTimer);
               pollTimer = null;
-              setMsg('Scan complete. Download is ready below.');
+              setMsg(isFinished
+                ? 'Scan complete. Download is ready below.'
+                : 'Scan cancelled — ' + done + ' of ' + total + ' were completed. Partial results are ready to download.');
             }
           } catch (e) {
             setMsg('Status check failed: ' + e, true);
+          }
+        }
+
+        async function cancelJob() {
+          if (!currentJobId) return;
+          const key = document.getElementById('apiKey').value;
+          const btn = document.getElementById('cancelBtn');
+          btn.disabled = true;
+          btn.textContent = 'Cancelling…';
+          try {
+            const resp = await fetch('/jobs/' + currentJobId + '/cancel', {
+              method: 'POST',
+              headers: { 'X-API-Key': key }
+            });
+            const data = await resp.json();
+            if (!resp.ok) { setMsg('Cancel failed: ' + (data.detail || resp.status), true); return; }
+            setMsg(data.message || 'Cancel requested.');
+            // Poll once immediately to reflect the change quickly, rather
+            // than waiting up to 3s for the next scheduled poll.
+            checkStatus();
+          } catch (e) {
+            setMsg('Cancel failed: ' + e, true);
+          } finally {
+            btn.disabled = false;
+            btn.textContent = 'Cancel scan';
           }
         }
 
