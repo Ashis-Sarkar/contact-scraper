@@ -219,6 +219,7 @@ def _run_batch_job(job_id, domains):
         _jobs[job_id]["total"] = len(domains)
         _jobs[job_id]["done"] = 0
         _jobs[job_id]["status"] = "running"
+        _jobs[job_id]["log"] = []
 
     results = []
     for i, domain in enumerate(domains, 1):
@@ -238,8 +239,21 @@ def _run_batch_job(job_id, domains):
 
         results.append(result)
 
+        # This is what shows up in the frontend as a live, per-domain line —
+        # the equivalent of Colab's "[i/N] domain -> status | emails: ..."
+        # console output. Kept short/summarized (not full pages_checked) so
+        # the status payload stays small even for a 1000+ domain job.
+        log_entry = {
+            "i": i,
+            "domain": domain,
+            "status_code": str(result.get("status_code", "")),
+            "emails": result.get("emails", ""),
+            "error": result.get("error", ""),
+        }
+
         with _jobs_lock:
             _jobs[job_id]["done"] = i
+            _jobs[job_id]["log"].append(log_entry)
 
         # Checkpoint every 3 domains, same cadence as the Colab version.
         if i % 3 == 0 or i == len(domains):
@@ -273,7 +287,7 @@ async def create_job(file: UploadFile = File(...), x_api_key: str = Header(defau
         raise HTTPException(status_code=400, detail="No domains found in the uploaded file")
 
     with _jobs_lock:
-        _jobs[job_id] = {"status": "queued", "total": len(domains), "done": 0}
+        _jobs[job_id] = {"status": "queued", "total": len(domains), "done": 0, "log": []}
 
     thread = threading.Thread(target=_run_batch_job, args=(job_id, domains), daemon=True)
     thread.start()
@@ -284,13 +298,26 @@ async def create_job(file: UploadFile = File(...), x_api_key: str = Header(defau
 
 
 @app.get("/jobs/{job_id}/status")
-def job_status(job_id: str, x_api_key: str = Header(default=None)):
+def job_status(job_id: str, since: int = 0, x_api_key: str = Header(default=None)):
+    """
+    since: only return log entries after this index — lets the frontend
+    poll efficiently on large jobs (1000+ domains) instead of re-sending
+    the entire log every few seconds.
+    """
     _check_api_key(x_api_key)
     with _jobs_lock:
         job = _jobs.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Unknown job_id")
-    return {"job_id": job_id, **job}
+        if not job:
+            raise HTTPException(status_code=404, detail="Unknown job_id")
+        full_log = job.get("log", [])
+        new_log = [entry for entry in full_log if entry["i"] > since]
+        return {
+            "job_id": job_id,
+            "status": job["status"],
+            "total": job["total"],
+            "done": job["done"],
+            "log": new_log,
+        }
 
 
 @app.get("/jobs/{job_id}/download")
@@ -307,13 +334,19 @@ def job_download(job_id: str, x_api_key: str = Header(default=None)):
 
 
 @app.get("/upload", response_class=HTMLResponse)
+@app.get("/upload", response_class=HTMLResponse)
 def upload_page():
     """
     A self-contained upload page — this is what you'd link to from
     WordPress (a button/menu link pointing here), or embed via an <iframe>
-    on a WordPress page if you want it to feel native to your site. Upload
-    a file, get a job ID, come back anytime (even from a different device)
-    to check progress and download — no Colab, no PC dependency at all.
+    on a WordPress page if you want it to feel native to your site.
+
+    Two ways to scan, shown side by side rather than as a mode toggle:
+      - Single site: calls /scrape directly, result appears immediately.
+      - Bulk file: calls /jobs, then polls /jobs/{id}/status for both the
+        progress bar AND a live-scrolling log of each domain as it
+        finishes — the same "[i/N] domain -> status | emails: ..." feel
+        as the Colab console output, not just a silent percentage.
     """
     return """
     <!DOCTYPE html>
@@ -350,17 +383,11 @@ def upload_page():
           color: var(--text);
           font-family: 'Space Grotesk', -apple-system, sans-serif;
           min-height: 100vh;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          padding: 32px 16px;
+          padding: 40px 16px 80px;
         }
         .mono { font-family: 'IBM Plex Mono', monospace; }
 
-        .card {
-          width: 100%;
-          max-width: 560px;
-        }
+        .wrap { max-width: 1080px; margin: 0 auto; }
 
         .eyebrow {
           display: flex;
@@ -374,31 +401,41 @@ def upload_page():
           margin-bottom: 14px;
         }
         .eyebrow .dot {
-          width: 6px;
-          height: 6px;
-          border-radius: 50%;
+          width: 6px; height: 6px; border-radius: 50%;
           background: var(--signal);
           box-shadow: 0 0 8px var(--signal);
         }
 
-        h1 {
-          font-size: 28px;
-          font-weight: 600;
-          letter-spacing: -0.01em;
-          margin: 0 0 8px;
+        h1 { font-size: 30px; font-weight: 600; letter-spacing: -0.01em; margin: 0 0 8px; }
+        .sub { color: var(--text-muted); font-size: 14.5px; line-height: 1.5; margin: 0 0 32px; max-width: 640px; }
+
+        /* ---- Side-by-side scan modes ---- */
+        .modes {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          gap: 20px;
+          align-items: start;
         }
-        .sub {
-          color: var(--text-muted);
-          font-size: 14.5px;
-          line-height: 1.5;
-          margin: 0 0 32px;
+        @media (max-width: 820px) {
+          .modes { grid-template-columns: 1fr; }
         }
 
         .panel {
           background: var(--panel);
           border: 1px solid var(--border);
           border-radius: 14px;
-          padding: 28px;
+          padding: 24px;
+        }
+        .panel-title {
+          font-size: 15px;
+          font-weight: 600;
+          margin: 0 0 4px;
+        }
+        .panel-desc {
+          font-size: 13px;
+          color: var(--text-muted);
+          margin: 0 0 18px;
+          line-height: 1.5;
         }
 
         label.field-label {
@@ -411,7 +448,7 @@ def upload_page():
           margin-bottom: 8px;
         }
 
-        input[type="password"] {
+        input[type="password"], input[type="text"] {
           width: 100%;
           background: var(--bg);
           border: 1px solid var(--border);
@@ -420,44 +457,32 @@ def upload_page():
           font-family: 'IBM Plex Mono', monospace;
           font-size: 14px;
           padding: 12px 14px;
-          margin-bottom: 20px;
+          margin-bottom: 16px;
           transition: border-color 0.15s ease;
         }
-        input[type="password"]:focus-visible {
+        input[type="password"]:focus-visible, input[type="text"]:focus-visible {
           outline: none;
           border-color: var(--signal);
         }
-        input[type="password"]::placeholder { color: var(--text-faint); }
+        input::placeholder { color: var(--text-faint); }
 
         .dropzone {
           border: 1.5px dashed var(--border-bright);
           border-radius: 10px;
-          padding: 24px;
+          padding: 20px;
           text-align: center;
           cursor: pointer;
           transition: border-color 0.15s ease, background 0.15s ease;
-          margin-bottom: 20px;
+          margin-bottom: 16px;
         }
         .dropzone:hover, .dropzone.drag-over {
           border-color: var(--signal-dim);
           background: rgba(61, 220, 151, 0.04);
         }
         .dropzone input[type="file"] { display: none; }
-        .dropzone .icon {
-          font-size: 22px;
-          margin-bottom: 8px;
-          opacity: 0.7;
-        }
-        .dropzone .fname {
-          font-family: 'IBM Plex Mono', monospace;
-          font-size: 13px;
-          color: var(--signal);
-          margin-top: 6px;
-        }
-        .dropzone .hint {
-          font-size: 13px;
-          color: var(--text-muted);
-        }
+        .dropzone .icon { font-size: 20px; margin-bottom: 6px; opacity: 0.7; }
+        .dropzone .fname { font-family: 'IBM Plex Mono', monospace; font-size: 12.5px; color: var(--signal); margin-top: 6px; }
+        .dropzone .hint { font-size: 12.5px; color: var(--text-muted); }
 
         button.primary {
           width: 100%;
@@ -467,22 +492,15 @@ def upload_page():
           border-radius: 8px;
           font-family: 'Space Grotesk', sans-serif;
           font-weight: 600;
-          font-size: 15px;
-          padding: 13px;
+          font-size: 14.5px;
+          padding: 12px;
           cursor: pointer;
           transition: opacity 0.15s ease, transform 0.1s ease;
         }
         button.primary:hover { opacity: 0.9; }
         button.primary:active { transform: scale(0.99); }
-        button.primary:disabled {
-          background: var(--border-bright);
-          color: var(--text-faint);
-          cursor: not-allowed;
-        }
-        button.primary:focus-visible {
-          outline: 2px solid var(--signal);
-          outline-offset: 2px;
-        }
+        button.primary:disabled { background: var(--border-bright); color: var(--text-faint); cursor: not-allowed; }
+        button.primary:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
 
         button.secondary {
           background: transparent;
@@ -491,169 +509,138 @@ def upload_page():
           border-radius: 8px;
           font-family: 'Space Grotesk', sans-serif;
           font-weight: 500;
-          font-size: 14px;
-          padding: 10px 16px;
+          font-size: 13.5px;
+          padding: 9px 14px;
           cursor: pointer;
           transition: border-color 0.15s ease;
         }
         button.secondary:hover { border-color: var(--signal-dim); }
-        button.secondary:focus-visible {
-          outline: 2px solid var(--signal);
-          outline-offset: 2px;
-        }
+        button.secondary:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
 
-        /* ---- Job readout: the signature element ---- */
-        .readout {
+        /* ---- Single-site result line ---- */
+        .single-result {
           display: none;
-          margin-top: 24px;
+          margin-top: 16px;
           background: var(--panel-raised);
           border: 1px solid var(--border);
-          border-radius: 14px;
-          padding: 24px;
+          border-radius: 10px;
+          padding: 14px 16px;
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 12.5px;
+          line-height: 1.7;
         }
+        .single-result.visible { display: block; }
+        .single-result .domain-name { color: var(--text); font-weight: 500; }
+        .single-result .found { color: var(--signal); }
+        .single-result .none { color: var(--text-faint); }
+
+        /* ---- Bulk job readout ---- */
+        .readout { display: none; margin-top: 18px; }
         .readout.visible { display: block; }
 
-        .readout-row {
-          display: flex;
-          justify-content: space-between;
-          align-items: baseline;
-          margin-bottom: 18px;
-        }
-        .readout-label {
-          font-family: 'IBM Plex Mono', monospace;
-          font-size: 11px;
-          letter-spacing: 0.1em;
-          text-transform: uppercase;
-          color: var(--text-faint);
-        }
-        .job-id {
-          font-family: 'IBM Plex Mono', monospace;
-          font-size: 13px;
-          color: var(--text);
-          background: var(--bg);
-          padding: 4px 10px;
-          border-radius: 6px;
-          border: 1px solid var(--border);
-        }
+        .readout-row { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 14px; }
+        .readout-label { font-family: 'IBM Plex Mono', monospace; font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--text-faint); }
+        .job-id { font-family: 'IBM Plex Mono', monospace; font-size: 12.5px; color: var(--text); background: var(--bg); padding: 3px 9px; border-radius: 6px; border: 1px solid var(--border); }
 
-        .scan-bar {
-          position: relative;
-          height: 6px;
-          background: var(--bg);
-          border-radius: 3px;
-          overflow: hidden;
-          margin-bottom: 14px;
-        }
-        .scan-fill {
-          position: absolute;
-          top: 0; left: 0; bottom: 0;
-          width: 0%;
-          background: linear-gradient(90deg, var(--signal-dim), var(--signal));
-          border-radius: 3px;
-          transition: width 0.4s ease;
-        }
+        .scan-bar { position: relative; height: 6px; background: var(--bg); border-radius: 3px; overflow: hidden; margin-bottom: 12px; }
+        .scan-fill { position: absolute; top: 0; left: 0; bottom: 0; width: 0%; background: linear-gradient(90deg, var(--signal-dim), var(--signal)); border-radius: 3px; transition: width 0.4s ease; }
         .scan-fill.running::after {
-          content: '';
-          position: absolute;
-          top: 0; right: 0; bottom: 0;
-          width: 40px;
+          content: ''; position: absolute; top: 0; right: 0; bottom: 0; width: 40px;
           background: linear-gradient(90deg, transparent, rgba(255,255,255,0.5));
           animation: sweep 1.3s ease-in-out infinite;
         }
-        @keyframes sweep {
-          0%, 100% { opacity: 0.3; }
-          50% { opacity: 0.9; }
-        }
-        @media (prefers-reduced-motion: reduce) {
-          .scan-fill.running::after { animation: none; }
-        }
+        @keyframes sweep { 0%, 100% { opacity: 0.3; } 50% { opacity: 0.9; } }
+        @media (prefers-reduced-motion: reduce) { .scan-fill.running::after { animation: none; } }
 
-        .readout-stats {
-          display: flex;
-          justify-content: space-between;
-          font-family: 'IBM Plex Mono', monospace;
-          font-size: 13px;
-          color: var(--text-muted);
-          margin-bottom: 20px;
-        }
+        .readout-stats { display: flex; justify-content: space-between; font-family: 'IBM Plex Mono', monospace; font-size: 12.5px; color: var(--text-muted); margin-bottom: 14px; }
         .readout-stats b { color: var(--text); font-weight: 500; }
-        .status-pill {
-          display: inline-flex;
-          align-items: center;
-          gap: 6px;
-          font-family: 'IBM Plex Mono', monospace;
-          font-size: 11px;
-          letter-spacing: 0.08em;
-          text-transform: uppercase;
-          padding: 3px 10px;
-          border-radius: 100px;
-        }
+        .status-pill { display: inline-flex; align-items: center; gap: 6px; font-family: 'IBM Plex Mono', monospace; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; padding: 3px 10px; border-radius: 100px; }
         .status-pill.running { background: rgba(242, 184, 75, 0.12); color: var(--scan); }
         .status-pill.finished { background: rgba(61, 220, 151, 0.12); color: var(--signal); }
         .status-pill .dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
         .status-pill.running .dot { animation: blink 1s ease-in-out infinite; }
         @keyframes blink { 50% { opacity: 0.3; } }
 
-        .readout-actions {
-          display: flex;
-          gap: 10px;
-        }
+        .readout-actions { display: flex; gap: 10px; margin-bottom: 4px; }
         .readout-actions button { flex: 1; }
 
-        .msg {
+        /* ---- Live console log ---- */
+        .console {
           margin-top: 16px;
+          background: #0d0f13;
+          border: 1px solid var(--border);
+          border-radius: 10px;
+          height: 220px;
+          overflow-y: auto;
+          padding: 12px 14px;
           font-family: 'IBM Plex Mono', monospace;
-          font-size: 12.5px;
-          line-height: 1.6;
-          color: var(--text-muted);
-          white-space: pre-wrap;
+          font-size: 11.5px;
+          line-height: 1.8;
         }
+        .console-line { white-space: pre-wrap; word-break: break-word; }
+        .console-line .idx { color: var(--text-faint); }
+        .console-line .dom { color: var(--text); }
+        .console-line .ok { color: var(--signal); }
+        .console-line .empty-e { color: var(--text-faint); }
+        .console-line .err { color: var(--error); }
+        .console-empty { color: var(--text-faint); font-style: italic; }
+
+        .msg { margin-top: 14px; font-family: 'IBM Plex Mono', monospace; font-size: 12px; line-height: 1.6; color: var(--text-muted); white-space: pre-wrap; }
         .msg.error { color: var(--error); }
 
-        .footnote {
-          text-align: center;
-          font-size: 12px;
-          color: var(--text-faint);
-          margin-top: 20px;
-        }
+        .footnote { text-align: center; font-size: 12px; color: var(--text-faint); margin-top: 28px; }
       </style>
     </head>
     <body>
-      <div class="card">
+      <div class="wrap">
         <div class="eyebrow"><span class="dot"></span> CONTACT SCANNER</div>
         <h1>Find the signal in the noise</h1>
-        <p class="sub">Upload a list of domains. Each one gets scanned for a real contact address — the tool runs on the server, so it keeps working after you close this tab.</p>
+        <p class="sub">Check one site instantly, or upload a full list. Bulk scans run on the server, so they keep going after you close this tab.</p>
 
-        <div class="panel">
-          <label class="field-label" for="apiKey">API Key</label>
-          <input type="password" id="apiKey" placeholder="Paste your key">
+        <input type="password" id="apiKey" placeholder="API key (used for both panels below)" style="max-width: 420px;">
 
-          <label class="field-label">Domain list</label>
-          <div class="dropzone" id="dropzone" onclick="document.getElementById('fileInput').click()">
-            <input type="file" id="fileInput" accept=".csv,.xlsx,.xls">
-            <div class="icon">&#8593;</div>
-            <div class="hint" id="dzHint">Drop a CSV or XLSX here, or click to choose</div>
-            <div class="fname" id="dzFname"></div>
+        <div class="modes">
+          <!-- ============ SINGLE SITE ============ -->
+          <div class="panel">
+            <p class="panel-title">Check one site</p>
+            <p class="panel-desc">Instant result — no job, no waiting.</p>
+
+            <label class="field-label" for="singleDomain">Domain</label>
+            <input type="text" id="singleDomain" placeholder="example.com">
+            <button class="primary" id="singleBtn" onclick="checkSingle()">Check site</button>
+
+            <div class="single-result" id="singleResult"></div>
           </div>
 
-          <button class="primary" id="uploadBtn" onclick="upload()">Start scan</button>
-        </div>
+          <!-- ============ BULK FILE ============ -->
+          <div class="panel">
+            <p class="panel-title">Bulk scan</p>
+            <p class="panel-desc">Upload a CSV or XLSX of domains.</p>
 
-        <div class="readout" id="readout">
-          <div class="readout-row">
-            <span class="readout-label">Job</span>
-            <span class="job-id mono" id="jobIdText"></span>
-          </div>
+            <div class="dropzone" id="dropzone" onclick="document.getElementById('fileInput').click()">
+              <input type="file" id="fileInput" accept=".csv,.xlsx,.xls">
+              <div class="icon">&#8593;</div>
+              <div class="hint" id="dzHint">Drop a file here, or click to choose</div>
+              <div class="fname" id="dzFname"></div>
+            </div>
+            <button class="primary" id="uploadBtn" onclick="upload()">Start scan</button>
 
-          <div class="scan-bar"><div class="scan-fill" id="scanFill"></div></div>
-          <div class="readout-stats">
-            <span><b id="doneCount">0</b> / <span id="totalCount">0</span> scanned</span>
-            <span class="status-pill running" id="statusPill"><span class="dot"></span><span id="statusText">queued</span></span>
-          </div>
-
-          <div class="readout-actions">
-            <button class="secondary" onclick="checkStatus()">Refresh status</button>
-            <button class="primary" id="downloadBtn" onclick="downloadResults()" style="display:none;">Download results</button>
+            <div class="readout" id="readout">
+              <div class="readout-row">
+                <span class="readout-label">Job</span>
+                <span class="job-id mono" id="jobIdText"></span>
+              </div>
+              <div class="scan-bar"><div class="scan-fill" id="scanFill"></div></div>
+              <div class="readout-stats">
+                <span><b id="doneCount">0</b> / <span id="totalCount">0</span> scanned</span>
+                <span class="status-pill running" id="statusPill"><span class="dot"></span><span id="statusText">queued</span></span>
+              </div>
+              <div class="readout-actions">
+                <button class="secondary" onclick="checkStatus()">Refresh now</button>
+                <button class="primary" id="downloadBtn" onclick="downloadResults()" style="display:none;">Download results</button>
+              </div>
+              <div class="console" id="console"><div class="console-empty">Waiting for the first result…</div></div>
+            </div>
           </div>
         </div>
 
@@ -664,6 +651,8 @@ def upload_page():
       <script>
         let currentJobId = null;
         let pollTimer = null;
+        let sinceIndex = 0;
+        let consoleHasEntries = false;
 
         const dropzone = document.getElementById('dropzone');
         const fileInput = document.getElementById('fileInput');
@@ -693,9 +682,56 @@ def upload_page():
           el.className = 'msg' + (isError ? ' error' : '');
         }
 
-        async function upload() {
+        function requireKey() {
           const key = document.getElementById('apiKey').value;
-          if (!key) { setMsg('Enter your API key first.', true); return; }
+          if (!key) { setMsg('Enter your API key first.', true); return null; }
+          return key;
+        }
+
+        // ============ SINGLE SITE ============
+        async function checkSingle() {
+          const key = requireKey();
+          if (!key) return;
+          const domain = document.getElementById('singleDomain').value.trim();
+          if (!domain) { setMsg('Enter a domain first.', true); return; }
+
+          const btn = document.getElementById('singleBtn');
+          const resultBox = document.getElementById('singleResult');
+          btn.disabled = true;
+          btn.textContent = 'Scanning…';
+          resultBox.classList.remove('visible');
+          setMsg('');
+
+          try {
+            const resp = await fetch('/scrape', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-API-Key': key },
+              body: JSON.stringify({ domain: domain })
+            });
+            const data = await resp.json();
+            if (!resp.ok) { setMsg('Error: ' + (data.detail || resp.status), true); return; }
+
+            const hasEmails = data.emails && data.emails.length > 0;
+            resultBox.innerHTML =
+              '<span class="domain-name">' + data.input_domain + '</span> — ' +
+              '<span class="mono">' + (data.status_code || '—') + '</span><br>' +
+              (hasEmails
+                ? '<span class="found">' + data.emails + '</span>'
+                : '<span class="none">no email found' + (data.error ? ' (' + data.error + ')' : '') + '</span>') +
+              '<br><span style="color:var(--text-faint)">' + data.seconds_taken + 's</span>';
+            resultBox.classList.add('visible');
+          } catch (e) {
+            setMsg('Check failed: ' + e, true);
+          } finally {
+            btn.disabled = false;
+            btn.textContent = 'Check site';
+          }
+        }
+
+        // ============ BULK FILE ============
+        async function upload() {
+          const key = requireKey();
+          if (!key) return;
           if (!fileInput.files.length) { setMsg('Choose a file first.', true); return; }
 
           const btn = document.getElementById('uploadBtn');
@@ -712,13 +748,16 @@ def upload_page():
             if (!resp.ok) { setMsg('Error: ' + (data.detail || resp.status), true); return; }
 
             currentJobId = data.job_id;
+            sinceIndex = 0;
+            consoleHasEntries = false;
             document.getElementById('jobIdText').textContent = currentJobId;
             document.getElementById('totalCount').textContent = data.total_domains;
             document.getElementById('readout').classList.add('visible');
+            document.getElementById('console').innerHTML = '<div class="console-empty">Waiting for the first result…</div>';
             setMsg('Scan started — ' + data.total_domains + ' domains queued.');
 
             if (pollTimer) clearInterval(pollTimer);
-            pollTimer = setInterval(checkStatus, 4000);
+            pollTimer = setInterval(checkStatus, 3000);
             checkStatus();
           } catch (e) {
             setMsg('Upload failed: ' + e, true);
@@ -728,11 +767,35 @@ def upload_page():
           }
         }
 
+        function appendConsoleLines(entries) {
+          const box = document.getElementById('console');
+          if (!consoleHasEntries) {
+            box.innerHTML = '';
+            consoleHasEntries = true;
+          }
+          for (const e of entries) {
+            const line = document.createElement('div');
+            line.className = 'console-line';
+            let statusSpan;
+            if (e.error && e.error !== 'js-rendered') {
+              statusSpan = '<span class="err">' + e.error + '</span>';
+            } else if (e.emails) {
+              statusSpan = '<span class="ok">' + e.emails + '</span>';
+            } else {
+              statusSpan = '<span class="empty-e">no email found</span>';
+            }
+            line.innerHTML = '<span class="idx">[' + e.i + ']</span> <span class="dom">' + e.domain + '</span> ' +
+                              '<span style="color:var(--text-faint)">' + (e.status_code || '—') + '</span> — ' + statusSpan;
+            box.appendChild(line);
+          }
+          box.scrollTop = box.scrollHeight;
+        }
+
         async function checkStatus() {
           if (!currentJobId) return;
           const key = document.getElementById('apiKey').value;
           try {
-            const resp = await fetch('/jobs/' + currentJobId + '/status', { headers: { 'X-API-Key': key } });
+            const resp = await fetch('/jobs/' + currentJobId + '/status?since=' + sinceIndex, { headers: { 'X-API-Key': key } });
             const data = await resp.json();
             if (!resp.ok) { setMsg('Error: ' + (data.detail || resp.status), true); return; }
 
@@ -743,6 +806,11 @@ def upload_page():
             document.getElementById('doneCount').textContent = done;
             document.getElementById('totalCount').textContent = total;
             document.getElementById('scanFill').style.width = pct + '%';
+
+            if (data.log && data.log.length) {
+              appendConsoleLines(data.log);
+              sinceIndex = data.log[data.log.length - 1].i;
+            }
 
             const pill = document.getElementById('statusPill');
             const isFinished = data.status === 'finished';
