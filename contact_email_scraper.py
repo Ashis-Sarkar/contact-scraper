@@ -40,7 +40,7 @@ import pandas as pd
 # ----------------------------------------------------------------------
 # CONFIG
 # ----------------------------------------------------------------------
-VERSION = "2026-07-04-a"   # bump marker so you can confirm you're on the latest file
+VERSION = "2026-07-12-a"   # bump marker so you can confirm you're on the latest file
 
 INPUT_FILE = "domains.csv"          # your input file: .csv or .xlsx, any filename,
                                      # with or without a header row, no fixed column name
@@ -1261,12 +1261,22 @@ def probe_gatsby_pagedata(base, session, site_domain):
             and _has_valid_tld(e) and not _is_placeholder(e)}
 
 
-def browser_rescrape(domain):
+def browser_rescrape(domain, stop_at_first_email=True):
     """
     Fallback pass for one domain. Order:
       1. FREE: Gatsby page-data.json probe (plain requests, no browser)
       2. Headless browser (Playwright) rendering of homepage + contact pages
     Returns (emails_set, pages_checked_list).
+
+    stop_at_first_email: if True (default — used for bulk/Colab runs where
+        speed matters at 1000+ domains), stops checking further pages the
+        moment ANY email is found anywhere. If False (used for the
+        single-site "thorough check" API endpoint), keeps visiting every
+        target page and merges emails from ALL of them — because a site's
+        homepage/contact page might yield one easy email while a SEPARATE
+        page (e.g. a JS-rendered "meet the team" section on /about-us/)
+        holds several more that would otherwise never be checked once the
+        first page succeeded.
     """
     url = normalize_url(domain)
     if not url:
@@ -1277,16 +1287,17 @@ def browser_rescrape(domain):
 
     # ---- Step 1: free Gatsby JSON probe ----
     session = requests.Session()
-    emails = probe_gatsby_pagedata(base, session, site_domain)
-    if emails:
-        return emails, [base + "/page-data/*.json"]
+    gatsby_emails = probe_gatsby_pagedata(base, session, site_domain)
+    if gatsby_emails and stop_at_first_email:
+        return gatsby_emails, [base + "/page-data/*.json"]
 
     # ---- Step 2: headless browser ----
     # Homepage first, then the highest-value contact pages.
     targets = [url] + [base + p for p in
                        ("/contact-us/", "/contact/", "/about-us/", "/about/")]
 
-    pages = []
+    emails = set(gatsby_emails)
+    pages = [base + "/page-data/*.json"] if gatsby_emails else []
     seen = set()
     for t in targets:
         key = t.rstrip("/")
@@ -1305,7 +1316,7 @@ def browser_rescrape(domain):
                 page_emails, t, page_text, site_domain
             )
         emails |= page_emails
-        if emails:
+        if emails and stop_at_first_email:
             break  # found something; no need to keep rendering
     return emails, pages
 
