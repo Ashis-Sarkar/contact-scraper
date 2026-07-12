@@ -309,7 +309,7 @@ def job_download(job_id: str, x_api_key: str = Header(default=None)):
 @app.get("/upload", response_class=HTMLResponse)
 def upload_page():
     """
-    A tiny, self-contained upload page — this is what you'd link to from
+    A self-contained upload page — this is what you'd link to from
     WordPress (a button/menu link pointing here), or embed via an <iframe>
     on a WordPress page if you want it to feel native to your site. Upload
     a file, get a job ID, come back anytime (even from a different device)
@@ -317,73 +317,449 @@ def upload_page():
     """
     return """
     <!DOCTYPE html>
-    <html>
+    <html lang="en">
     <head>
-      <title>Contact Email Scraper</title>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0">
+      <title>Contact Scanner</title>
+      <link rel="preconnect" href="https://fonts.googleapis.com">
+      <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+      <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
       <style>
-        body { font-family: -apple-system, sans-serif; max-width: 560px; margin: 60px auto; padding: 0 20px; }
-        h1 { font-size: 22px; }
-        input, button { font-size: 15px; padding: 10px; margin: 8px 0; }
-        button { cursor: pointer; background: #2563eb; color: white; border: none; border-radius: 6px; padding: 10px 18px; }
-        button:disabled { background: #999; }
-        #status { margin-top: 20px; padding: 14px; background: #f3f4f6; border-radius: 8px; white-space: pre-wrap; font-family: monospace; font-size: 13px; }
-        #jobIdBox { margin-top: 16px; }
+        :root {
+          --bg: #12141a;
+          --panel: #191c23;
+          --panel-raised: #1f232b;
+          --border: #2a2e38;
+          --border-bright: #3a4050;
+          --text: #e8e9ed;
+          --text-muted: #8b909c;
+          --text-faint: #565b68;
+          --signal: #3ddc97;
+          --signal-dim: #2a8c66;
+          --scan: #f2b84b;
+          --error: #ef6461;
+        }
+        * { box-sizing: border-box; }
+        body {
+          margin: 0;
+          background: var(--bg);
+          background-image:
+            radial-gradient(circle at 15% 0%, rgba(61, 220, 151, 0.06), transparent 40%),
+            radial-gradient(circle at 85% 100%, rgba(242, 184, 75, 0.05), transparent 40%);
+          color: var(--text);
+          font-family: 'Space Grotesk', -apple-system, sans-serif;
+          min-height: 100vh;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 32px 16px;
+        }
+        .mono { font-family: 'IBM Plex Mono', monospace; }
+
+        .card {
+          width: 100%;
+          max-width: 560px;
+        }
+
+        .eyebrow {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 11px;
+          letter-spacing: 0.18em;
+          text-transform: uppercase;
+          color: var(--text-faint);
+          margin-bottom: 14px;
+        }
+        .eyebrow .dot {
+          width: 6px;
+          height: 6px;
+          border-radius: 50%;
+          background: var(--signal);
+          box-shadow: 0 0 8px var(--signal);
+        }
+
+        h1 {
+          font-size: 28px;
+          font-weight: 600;
+          letter-spacing: -0.01em;
+          margin: 0 0 8px;
+        }
+        .sub {
+          color: var(--text-muted);
+          font-size: 14.5px;
+          line-height: 1.5;
+          margin: 0 0 32px;
+        }
+
+        .panel {
+          background: var(--panel);
+          border: 1px solid var(--border);
+          border-radius: 14px;
+          padding: 28px;
+        }
+
+        label.field-label {
+          display: block;
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 11px;
+          letter-spacing: 0.1em;
+          text-transform: uppercase;
+          color: var(--text-faint);
+          margin-bottom: 8px;
+        }
+
+        input[type="password"] {
+          width: 100%;
+          background: var(--bg);
+          border: 1px solid var(--border);
+          border-radius: 8px;
+          color: var(--text);
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 14px;
+          padding: 12px 14px;
+          margin-bottom: 20px;
+          transition: border-color 0.15s ease;
+        }
+        input[type="password"]:focus-visible {
+          outline: none;
+          border-color: var(--signal);
+        }
+        input[type="password"]::placeholder { color: var(--text-faint); }
+
+        .dropzone {
+          border: 1.5px dashed var(--border-bright);
+          border-radius: 10px;
+          padding: 24px;
+          text-align: center;
+          cursor: pointer;
+          transition: border-color 0.15s ease, background 0.15s ease;
+          margin-bottom: 20px;
+        }
+        .dropzone:hover, .dropzone.drag-over {
+          border-color: var(--signal-dim);
+          background: rgba(61, 220, 151, 0.04);
+        }
+        .dropzone input[type="file"] { display: none; }
+        .dropzone .icon {
+          font-size: 22px;
+          margin-bottom: 8px;
+          opacity: 0.7;
+        }
+        .dropzone .fname {
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 13px;
+          color: var(--signal);
+          margin-top: 6px;
+        }
+        .dropzone .hint {
+          font-size: 13px;
+          color: var(--text-muted);
+        }
+
+        button.primary {
+          width: 100%;
+          background: var(--signal);
+          color: #0a1410;
+          border: none;
+          border-radius: 8px;
+          font-family: 'Space Grotesk', sans-serif;
+          font-weight: 600;
+          font-size: 15px;
+          padding: 13px;
+          cursor: pointer;
+          transition: opacity 0.15s ease, transform 0.1s ease;
+        }
+        button.primary:hover { opacity: 0.9; }
+        button.primary:active { transform: scale(0.99); }
+        button.primary:disabled {
+          background: var(--border-bright);
+          color: var(--text-faint);
+          cursor: not-allowed;
+        }
+        button.primary:focus-visible {
+          outline: 2px solid var(--signal);
+          outline-offset: 2px;
+        }
+
+        button.secondary {
+          background: transparent;
+          color: var(--text);
+          border: 1px solid var(--border-bright);
+          border-radius: 8px;
+          font-family: 'Space Grotesk', sans-serif;
+          font-weight: 500;
+          font-size: 14px;
+          padding: 10px 16px;
+          cursor: pointer;
+          transition: border-color 0.15s ease;
+        }
+        button.secondary:hover { border-color: var(--signal-dim); }
+        button.secondary:focus-visible {
+          outline: 2px solid var(--signal);
+          outline-offset: 2px;
+        }
+
+        /* ---- Job readout: the signature element ---- */
+        .readout {
+          display: none;
+          margin-top: 24px;
+          background: var(--panel-raised);
+          border: 1px solid var(--border);
+          border-radius: 14px;
+          padding: 24px;
+        }
+        .readout.visible { display: block; }
+
+        .readout-row {
+          display: flex;
+          justify-content: space-between;
+          align-items: baseline;
+          margin-bottom: 18px;
+        }
+        .readout-label {
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 11px;
+          letter-spacing: 0.1em;
+          text-transform: uppercase;
+          color: var(--text-faint);
+        }
+        .job-id {
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 13px;
+          color: var(--text);
+          background: var(--bg);
+          padding: 4px 10px;
+          border-radius: 6px;
+          border: 1px solid var(--border);
+        }
+
+        .scan-bar {
+          position: relative;
+          height: 6px;
+          background: var(--bg);
+          border-radius: 3px;
+          overflow: hidden;
+          margin-bottom: 14px;
+        }
+        .scan-fill {
+          position: absolute;
+          top: 0; left: 0; bottom: 0;
+          width: 0%;
+          background: linear-gradient(90deg, var(--signal-dim), var(--signal));
+          border-radius: 3px;
+          transition: width 0.4s ease;
+        }
+        .scan-fill.running::after {
+          content: '';
+          position: absolute;
+          top: 0; right: 0; bottom: 0;
+          width: 40px;
+          background: linear-gradient(90deg, transparent, rgba(255,255,255,0.5));
+          animation: sweep 1.3s ease-in-out infinite;
+        }
+        @keyframes sweep {
+          0%, 100% { opacity: 0.3; }
+          50% { opacity: 0.9; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .scan-fill.running::after { animation: none; }
+        }
+
+        .readout-stats {
+          display: flex;
+          justify-content: space-between;
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 13px;
+          color: var(--text-muted);
+          margin-bottom: 20px;
+        }
+        .readout-stats b { color: var(--text); font-weight: 500; }
+        .status-pill {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 11px;
+          letter-spacing: 0.08em;
+          text-transform: uppercase;
+          padding: 3px 10px;
+          border-radius: 100px;
+        }
+        .status-pill.running { background: rgba(242, 184, 75, 0.12); color: var(--scan); }
+        .status-pill.finished { background: rgba(61, 220, 151, 0.12); color: var(--signal); }
+        .status-pill .dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+        .status-pill.running .dot { animation: blink 1s ease-in-out infinite; }
+        @keyframes blink { 50% { opacity: 0.3; } }
+
+        .readout-actions {
+          display: flex;
+          gap: 10px;
+        }
+        .readout-actions button { flex: 1; }
+
+        .msg {
+          margin-top: 16px;
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 12.5px;
+          line-height: 1.6;
+          color: var(--text-muted);
+          white-space: pre-wrap;
+        }
+        .msg.error { color: var(--error); }
+
+        .footnote {
+          text-align: center;
+          font-size: 12px;
+          color: var(--text-faint);
+          margin-top: 20px;
+        }
       </style>
     </head>
     <body>
-      <h1>Contact Email Scraper</h1>
-      <p>Upload a CSV/XLSX of domains. Processing runs on the server — close this tab any time.</p>
+      <div class="card">
+        <div class="eyebrow"><span class="dot"></span> CONTACT SCANNER</div>
+        <h1>Find the signal in the noise</h1>
+        <p class="sub">Upload a list of domains. Each one gets scanned for a real contact address — the tool runs on the server, so it keeps working after you close this tab.</p>
 
-      <input type="password" id="apiKey" placeholder="API key" style="width: 100%; box-sizing: border-box;"><br>
-      <input type="file" id="fileInput"><br>
-      <button onclick="upload()">Upload &amp; Start</button>
+        <div class="panel">
+          <label class="field-label" for="apiKey">API Key</label>
+          <input type="password" id="apiKey" placeholder="Paste your key">
 
-      <div id="jobIdBox" style="display:none;">
-        <p>Job ID: <b id="jobIdText"></b> — save this to check back later.</p>
-        <button onclick="checkStatus()">Check Status</button>
-        <button id="downloadBtn" onclick="downloadResults()" style="display:none;">Download Results</button>
+          <label class="field-label">Domain list</label>
+          <div class="dropzone" id="dropzone" onclick="document.getElementById('fileInput').click()">
+            <input type="file" id="fileInput" accept=".csv,.xlsx,.xls">
+            <div class="icon">&#8593;</div>
+            <div class="hint" id="dzHint">Drop a CSV or XLSX here, or click to choose</div>
+            <div class="fname" id="dzFname"></div>
+          </div>
+
+          <button class="primary" id="uploadBtn" onclick="upload()">Start scan</button>
+        </div>
+
+        <div class="readout" id="readout">
+          <div class="readout-row">
+            <span class="readout-label">Job</span>
+            <span class="job-id mono" id="jobIdText"></span>
+          </div>
+
+          <div class="scan-bar"><div class="scan-fill" id="scanFill"></div></div>
+          <div class="readout-stats">
+            <span><b id="doneCount">0</b> / <span id="totalCount">0</span> scanned</span>
+            <span class="status-pill running" id="statusPill"><span class="dot"></span><span id="statusText">queued</span></span>
+          </div>
+
+          <div class="readout-actions">
+            <button class="secondary" onclick="checkStatus()">Refresh status</button>
+            <button class="primary" id="downloadBtn" onclick="downloadResults()" style="display:none;">Download results</button>
+          </div>
+        </div>
+
+        <div class="msg" id="msg"></div>
+        <p class="footnote">Job IDs aren't shareable links — keep your API key private.</p>
       </div>
-
-      <div id="status"></div>
 
       <script>
         let currentJobId = null;
+        let pollTimer = null;
+
+        const dropzone = document.getElementById('dropzone');
+        const fileInput = document.getElementById('fileInput');
+
+        fileInput.addEventListener('change', () => {
+          if (fileInput.files.length) {
+            document.getElementById('dzFname').textContent = fileInput.files[0].name;
+            document.getElementById('dzHint').textContent = 'File selected — click Start scan';
+          }
+        });
+        ['dragenter', 'dragover'].forEach(evt =>
+          dropzone.addEventListener(evt, e => { e.preventDefault(); dropzone.classList.add('drag-over'); })
+        );
+        ['dragleave', 'drop'].forEach(evt =>
+          dropzone.addEventListener(evt, e => { e.preventDefault(); dropzone.classList.remove('drag-over'); })
+        );
+        dropzone.addEventListener('drop', e => {
+          if (e.dataTransfer.files.length) {
+            fileInput.files = e.dataTransfer.files;
+            fileInput.dispatchEvent(new Event('change'));
+          }
+        });
+
+        function setMsg(text, isError) {
+          const el = document.getElementById('msg');
+          el.textContent = text || '';
+          el.className = 'msg' + (isError ? ' error' : '');
+        }
 
         async function upload() {
           const key = document.getElementById('apiKey').value;
-          const fileInput = document.getElementById('fileInput');
-          if (!fileInput.files.length) { alert('Choose a file first'); return; }
+          if (!key) { setMsg('Enter your API key first.', true); return; }
+          if (!fileInput.files.length) { setMsg('Choose a file first.', true); return; }
+
+          const btn = document.getElementById('uploadBtn');
+          btn.disabled = true;
+          btn.textContent = 'Uploading…';
+          setMsg('');
 
           const formData = new FormData();
           formData.append('file', fileInput.files[0]);
 
-          document.getElementById('status').textContent = 'Uploading...';
-          const resp = await fetch('/jobs', {
-            method: 'POST',
-            headers: { 'X-API-Key': key },
-            body: formData
-          });
-          const data = await resp.json();
-          if (!resp.ok) {
-            document.getElementById('status').textContent = 'Error: ' + JSON.stringify(data);
-            return;
+          try {
+            const resp = await fetch('/jobs', { method: 'POST', headers: { 'X-API-Key': key }, body: formData });
+            const data = await resp.json();
+            if (!resp.ok) { setMsg('Error: ' + (data.detail || resp.status), true); return; }
+
+            currentJobId = data.job_id;
+            document.getElementById('jobIdText').textContent = currentJobId;
+            document.getElementById('totalCount').textContent = data.total_domains;
+            document.getElementById('readout').classList.add('visible');
+            setMsg('Scan started — ' + data.total_domains + ' domains queued.');
+
+            if (pollTimer) clearInterval(pollTimer);
+            pollTimer = setInterval(checkStatus, 4000);
+            checkStatus();
+          } catch (e) {
+            setMsg('Upload failed: ' + e, true);
+          } finally {
+            btn.disabled = false;
+            btn.textContent = 'Start scan';
           }
-          currentJobId = data.job_id;
-          document.getElementById('jobIdText').textContent = currentJobId;
-          document.getElementById('jobIdBox').style.display = 'block';
-          document.getElementById('status').textContent =
-            'Started. Total domains: ' + data.total_domains + '\\nJob ID: ' + currentJobId;
         }
 
         async function checkStatus() {
+          if (!currentJobId) return;
           const key = document.getElementById('apiKey').value;
-          const resp = await fetch('/jobs/' + currentJobId + '/status', {
-            headers: { 'X-API-Key': key }
-          });
-          const data = await resp.json();
-          document.getElementById('status').textContent = JSON.stringify(data, null, 2);
-          if (data.status === 'finished' || data.done > 0) {
-            document.getElementById('downloadBtn').style.display = 'inline';
+          try {
+            const resp = await fetch('/jobs/' + currentJobId + '/status', { headers: { 'X-API-Key': key } });
+            const data = await resp.json();
+            if (!resp.ok) { setMsg('Error: ' + (data.detail || resp.status), true); return; }
+
+            const done = data.done || 0;
+            const total = data.total || 1;
+            const pct = Math.min(100, Math.round((done / total) * 100));
+
+            document.getElementById('doneCount').textContent = done;
+            document.getElementById('totalCount').textContent = total;
+            document.getElementById('scanFill').style.width = pct + '%';
+
+            const pill = document.getElementById('statusPill');
+            const isFinished = data.status === 'finished';
+            pill.className = 'status-pill ' + (isFinished ? 'finished' : 'running');
+            document.getElementById('statusText').textContent = isFinished ? 'done' : data.status;
+            document.getElementById('scanFill').classList.toggle('running', !isFinished);
+
+            if (isFinished || done > 0) {
+              document.getElementById('downloadBtn').style.display = 'block';
+            }
+            if (isFinished && pollTimer) {
+              clearInterval(pollTimer);
+              pollTimer = null;
+              setMsg('Scan complete. Download is ready below.');
+            }
+          } catch (e) {
+            setMsg('Status check failed: ' + e, true);
           }
         }
 
@@ -393,23 +769,25 @@ def upload_page():
           // the file with the header set correctly, then trigger a save
           // using a Blob. This is what actually works with header-based auth.
           const key = document.getElementById('apiKey').value;
-          const resp = await fetch('/jobs/' + currentJobId + '/download', {
-            headers: { 'X-API-Key': key }
-          });
-          if (!resp.ok) {
-            const err = await resp.json().catch(() => ({}));
-            alert('Download failed: ' + (err.detail || resp.status));
-            return;
+          try {
+            const resp = await fetch('/jobs/' + currentJobId + '/download', { headers: { 'X-API-Key': key } });
+            if (!resp.ok) {
+              const err = await resp.json().catch(() => ({}));
+              setMsg('Download failed: ' + (err.detail || resp.status), true);
+              return;
+            }
+            const blob = await resp.blob();
+            const url = window.URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'contact_results_' + currentJobId + '.csv';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            window.URL.revokeObjectURL(url);
+          } catch (e) {
+            setMsg('Download failed: ' + e, true);
           }
-          const blob = await resp.blob();
-          const url = window.URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = 'contact_results_' + currentJobId + '.csv';
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          window.URL.revokeObjectURL(url);
         }
       </script>
     </body>
