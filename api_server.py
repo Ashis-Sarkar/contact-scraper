@@ -159,14 +159,23 @@ def health_check():
 def scrape_one_domain(req: ScrapeRequest, x_api_key: str = Header(default=None)):
     """
     Scrape ONE domain and return whatever contact info is found — designed
-    to be called once per new row from a Google Sheet automation.
+    for a thorough one-off check (the "Check one site" panel), or a single
+    row from a Google Sheet automation.
 
-    Runs the exact same pipeline as the Colab script: fast requests-based
-    pass first, then the headless-browser fallback if nothing was found.
-    This means a single call can take anywhere from ~2 seconds (fast path
-    succeeds) up to ~30-60 seconds (needs the browser fallback) — set your
-    n8n/Make HTTP module's timeout generously (90s+) to avoid cutting off
-    slower domains.
+    Unlike the bulk job pipeline, this ALWAYS also tries the headless-
+    browser pass and merges anything extra it finds — not just when the
+    fast pass came back completely empty. Why: a site's homepage/contact
+    page might yield one easy email (e.g. support@yoursite.com) via the
+    fast pass, while a DIFFERENT page — like a JS-rendered "meet the team"
+    section on the About page — needs the browser to reveal several more.
+    Stopping at "found something" would silently miss those. The bulk job
+    pipeline still uses the cheaper "only fall back if truly empty" rule,
+    since that trade-off (speed over completeness) makes sense at 1000+
+    domains — but a single manual check should be as thorough as possible.
+
+    This means a single call can take ~30-60+ seconds (it always runs the
+    browser pass) — set your n8n/Make HTTP module's timeout generously
+    (90s+) if calling this from an automation.
     """
     _check_api_key(x_api_key)
 
@@ -178,16 +187,14 @@ def scrape_one_domain(req: ScrapeRequest, x_api_key: str = Header(default=None))
 
     result = ces.process_domain(domain)
 
-    # Mirror the same Phase 2 behavior as the batch script: if nothing was
-    # found (and it's not a clean "blocked" result), try the browser fallback.
-    if not result["emails"] and result["error"] not in (
-        "blocked-cloudflare-challenge",
-    ):
+    if result["error"] != "blocked-cloudflare-challenge":
         emails, pages = ces.browser_rescrape(domain)
         if emails:
-            result["emails"] = "; ".join(sorted(emails))
-            existing = result["pages_checked"]
-            result["pages_checked"] = (existing + " | " if existing else "") + " | ".join(pages)
+            existing_emails = {e.strip() for e in result["emails"].split(";") if e.strip()}
+            merged = existing_emails | emails
+            result["emails"] = "; ".join(sorted(merged))
+            existing_pages = result["pages_checked"]
+            result["pages_checked"] = (existing_pages + " | " if existing_pages else "") + " | ".join(pages)
             result["error"] = (result["error"] + "; " if result["error"] else "") + "js-rendered"
 
     result["seconds_taken"] = round(time.time() - start, 2)
